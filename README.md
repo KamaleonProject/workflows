@@ -53,7 +53,7 @@ Para producción, fija la llamada a un tag estable o a un SHA; usa `@main` solo 
 - Solo revisa PRs abiertos cuyo head pertenece al mismo repositorio. Los PRs de forks se rechazan para no exponer la clave; si falta el secreto, el job lo indica y no llama a los modelos.
 - Publica una revisión con evento `COMMENT` y comentarios inline; no aprueba ni bloquea el PR. Limita la salida a 30 hallazgos y omite ubicaciones que no estén en líneas modificadas.
 - Usa versiones fijadas de OpenCode, OCR, el plugin y GitHub Actions. Descarta la configuración/plugin local del proyecto llamador para no ejecutar plugins aportados por el PR.
-- El acceso al workflow central privado se configura en los dos repositorios, como se explica en «Acceso al repositorio central privado» más abajo.
+- Este repositorio es público, así que cualquier repositorio consumidor puede llamar al workflow sin configuración de acceso adicional.
 
 ## Lint de workflows de GitHub Actions
 
@@ -103,14 +103,11 @@ No es necesario configurar ni pasar secrets. El job invocado se ejecuta solo con
 
 Fija los consumidores a un tag de release estable como `@v1`, o a un SHA de commit inmutable para mayor seguridad de la cadena de suministro. Evita `@main` en consumidores de producción; queda reservado para desarrollo y para la autovalidación de este repositorio, que invoca el workflow en el mismo commit mediante `./.github/workflows/lint-github-actions.yml`.
 
-### Acceso al repositorio central privado
+### Acceso desde repositorios consumidores
 
-Este repositorio es privado. Un administrador de la organización debe habilitar el acceso para cada repositorio consumidor:
+Este repositorio es público, así que los repositorios consumidores públicos o privados pueden llamar a sus workflows reutilizables sin configurar accesos: GitHub solo permite que un repositorio público llame workflows de repositorios públicos, y con este repositorio público la restricción no aplica. El repositorio consumidor debe tener permitido el uso de actions y workflows reutilizables en **Settings → Actions → General** (la configuración por defecto lo permite).
 
-1. En el repositorio central, ve a **Settings → Actions → General → Access** y asegura que el repositorio sea accesible para los repositorios de la organización (ajuste de acceso a repositorios privados).
-2. En cada repositorio consumidor, ve a **Settings → Actions → General → Actions permissions** y permite workflows reutilizables de `KamaleonProject/workflows`.
-
-Sin estos ajustes, la llamada `uses:` falla antes de iniciar el job de lint.
+El repositorio central solo necesita sus propios secrets si algún workflow consumidor no los pasa desde el repositorio llamador; la revisión con IA recibe `OPENCODE_API_KEY` del repositorio consumidor.
 
 ### Dependencias
 
