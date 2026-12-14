@@ -108,7 +108,9 @@ jobs:
         run: |
           set -euo pipefail
           npm install --global --no-audit --no-fund @alibaba-group/open-code-review@1.14.13
-          curl -fsSL https://opencode.ai/install | bash -s -- --version 1.19.6 --no-modify-path
+          # OpenCode 2 is required: the project config and the OCR plugin use the V2
+          # permissions/agents schema and the plugin's `id` + `setup` V2 entrypoint.
+          curl -fsSL https://opencode.ai/v2/install | bash -s -- --version 2.5.1 --no-modify-path
           # $GITHUB_PATH written by the installer only applies to later steps.
           export PATH="$HOME/.opencode/bin:$PATH"
           mkdir -p "$HOME/.config/opencode/plugins"
