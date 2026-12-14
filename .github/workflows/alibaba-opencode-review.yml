@@ -15,7 +15,7 @@ on:
 permissions:
   contents: read
   pull-requests: write
-  checks: write
+  statuses: write
 
 jobs:
   review:
@@ -28,7 +28,7 @@ jobs:
     permissions:
       contents: read
       pull-requests: write
-      checks: write
+      statuses: write
     steps:
       - name: Verify human approval and resolve the pull request
         id: approval
@@ -76,20 +76,6 @@ jobs:
             core.setOutput('number', String(pull_number))
             core.setOutput('base_sha', pull.data.base.sha)
             core.setOutput('head_sha', pull.data.head.sha)
-            const check = await github.rest.checks.create({
-              owner,
-              repo,
-              name: 'AI review',
-              head_sha: pull.data.head.sha,
-              status: 'in_progress',
-              started_at: new Date().toISOString(),
-              details_url: `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`,
-              output: {
-                title: 'AI review in progress',
-                summary: `Running AI inline review for commit \`${pull.data.head.sha}\`.`,
-              },
-            })
-            core.setOutput('check_run_id', String(check.data.id))
 
       - name: Check whether the OpenCode key was provided
         id: key
@@ -103,6 +89,25 @@ jobs:
           else
             echo "available=true" >> "$GITHUB_OUTPUT"
           fi
+
+      - name: Mark AI review as pending
+        if: steps.key.outputs.available == 'true'
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        env:
+          HEAD_SHA: ${{ steps.approval.outputs.head_sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        with:
+          script: |
+            const { owner, repo } = context.repo
+            await github.rest.repos.createCommitStatus({
+              owner,
+              repo,
+              sha: process.env.HEAD_SHA,
+              state: 'pending',
+              context: 'AI review',
+              description: 'AI review in progress',
+              target_url: process.env.RUN_URL,
+            })
 
       - name: Check out the approved pull request commit
         if: steps.key.outputs.available == 'true'
@@ -396,12 +401,11 @@ jobs:
             core.setOutput('published', 'true')
             core.info(`Published review ${response.data.id} with ${comments.length} inline comments.`)
 
-      - name: Complete AI review check run
-        if: always() && steps.approval.outputs.check_run_id != ''
+      - name: Report AI review status
+        if: always() && steps.key.outputs.available == 'true'
         uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
         env:
-          CHECK_RUN_ID: ${{ steps.approval.outputs.check_run_id }}
-          KEY_AVAILABLE: ${{ steps.key.outputs.available }}
+          HEAD_SHA: ${{ steps.approval.outputs.head_sha }}
           REVIEW_OUTCOME: ${{ steps.review.outcome }}
           PUBLISH_OUTCOME: ${{ steps.publish.outcome }}
           COMMENTS: ${{ steps.publish.outputs.comments }}
@@ -410,36 +414,27 @@ jobs:
         with:
           script: |
             const { owner, repo } = context.repo
-            const check_run_id = Number(process.env.CHECK_RUN_ID)
-            const keyAvailable = process.env.KEY_AVAILABLE === 'true'
             const reviewOutcome = process.env.REVIEW_OUTCOME || 'skipped'
             const publishOutcome = process.env.PUBLISH_OUTCOME || 'skipped'
-            let conclusion
-            let title
-            let summary
-            if (!keyAvailable) {
-              conclusion = 'neutral'
-              title = 'AI review skipped'
-              summary = '`OPENCODE_API_KEY` is not configured in this repository, so the review did not run.'
-            } else if (reviewOutcome === 'success' && publishOutcome === 'success') {
+            let state
+            let description
+            if (reviewOutcome === 'success' && publishOutcome === 'success') {
               const comments = Number(process.env.COMMENTS || '0')
-              conclusion = 'success'
-              title = comments > 0
-                ? `AI review completed with ${comments} inline comment(s)`
-                : 'AI review completed with no actionable findings'
-              const reportSummary = (process.env.REPORT_SUMMARY || '').trim() || 'Revisión automática completada.'
-              summary = `${reportSummary}\n\nHallazgos inline: ${comments}.\n\n[Ver ejecución](${process.env.RUN_URL})`
+              const reportSummary = (process.env.REPORT_SUMMARY || '').replace(/\s+/g, ' ').trim()
+              state = 'success'
+              description = comments > 0
+                ? `AI review: ${comments} inline comment(s). ${reportSummary}`
+                : `AI review: no actionable findings. ${reportSummary}`
             } else {
-              conclusion = 'failure'
-              title = 'AI review failed'
-              summary = `La revisión con IA no terminó correctamente (paso de revisión: ${reviewOutcome}; paso de publicación: ${publishOutcome}).\n\n[Ver logs](${process.env.RUN_URL})`
+              state = 'failure'
+              description = `AI review failed (review: ${reviewOutcome}; publish: ${publishOutcome}). See logs.`
             }
-            await github.rest.checks.update({
+            await github.rest.repos.createCommitStatus({
               owner,
               repo,
-              check_run_id,
-              status: 'completed',
-              conclusion,
-              completed_at: new Date().toISOString(),
-              output: { title, summary: summary.slice(0, 60000) },
+              sha: process.env.HEAD_SHA,
+              state,
+              context: 'AI review',
+              description: description.slice(0, 140),
+              target_url: process.env.RUN_URL,
             })
