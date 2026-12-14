@@ -109,6 +109,8 @@ jobs:
           set -euo pipefail
           npm install --global --no-audit --no-fund @alibaba-group/open-code-review@1.14.13
           curl -fsSL https://opencode.ai/install | bash -s -- --version 1.19.6 --no-modify-path
+          # $GITHUB_PATH written by the installer only applies to later steps.
+          export PATH="$HOME/.opencode/bin:$PATH"
           mkdir -p "$HOME/.config/opencode/plugins"
           curl -fsSL \
             https://raw.githubusercontent.com/alibaba/open-code-review/868682e1f1e2203a330e5f1b1ea10741ecfec850/plugins/open-code-review/opencode/open-code-review.ts \
