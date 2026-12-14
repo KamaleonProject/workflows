@@ -15,6 +15,7 @@ on:
 permissions:
   contents: read
   pull-requests: write
+  checks: write
 
 jobs:
   review:
@@ -27,6 +28,7 @@ jobs:
     permissions:
       contents: read
       pull-requests: write
+      checks: write
     steps:
       - name: Verify human approval and resolve the pull request
         id: approval
@@ -74,6 +76,20 @@ jobs:
             core.setOutput('number', String(pull_number))
             core.setOutput('base_sha', pull.data.base.sha)
             core.setOutput('head_sha', pull.data.head.sha)
+            const check = await github.rest.checks.create({
+              owner,
+              repo,
+              name: 'AI review',
+              head_sha: pull.data.head.sha,
+              status: 'in_progress',
+              started_at: new Date().toISOString(),
+              details_url: `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`,
+              output: {
+                title: 'AI review in progress',
+                summary: `Running AI inline review for commit \`${pull.data.head.sha}\`.`,
+              },
+            })
+            core.setOutput('check_run_id', String(check.data.id))
 
       - name: Check whether the OpenCode key was provided
         id: key
@@ -124,6 +140,7 @@ jobs:
           opencode --version
 
       - name: Run delegated review and save structured findings
+        id: review
         if: steps.key.outputs.available == 'true'
         shell: bash
         env:
@@ -202,6 +219,7 @@ jobs:
             > "$EVENTS_FILE"
 
       - name: Publish one GitHub review with validated inline comments
+        id: publish
         if: steps.key.outputs.available == 'true'
         uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
         env:
@@ -354,22 +372,74 @@ jobs:
             }
 
             const comments = [...commentsByKey.values()]
+            const reportSummary = report.summary.trim().slice(0, 5000) || 'Revisión automática completada.'
+            core.setOutput('summary', reportSummary)
+            core.setOutput('comments', String(comments.length))
+            await core.summary
+              .addHeading('Alibaba Open Code Review')
+              .addRaw(`${reportSummary}\n\nHallazgos inline publicados: ${comments.length}.`)
+              .write()
             if (comments.length === 0) {
-              await core.summary
-                .addHeading('Alibaba Open Code Review')
-                .addRaw('No actionable findings with valid anchors in the current PR diff.')
-                .write()
+              core.setOutput('published', 'false')
               core.info('No valid inline findings to publish.')
               return
             }
-            const summary = report.summary.trim().slice(0, 5000) || 'Revisión automática completada.'
             const response = await github.rest.pulls.createReview({
               owner,
               repo,
               pull_number,
               commit_id: pull.data.head.sha,
               event: 'COMMENT',
-              body: `Revisión automática con Alibaba Open Code Review. GPT-6 Luna coordinó el análisis y DeepSeek V4.1 Flash recopiló contexto.\n\n${summary}\n\nHallazgos inline: ${comments.length}.`,
+              body: `Revisión automática con Alibaba Open Code Review. GPT-6 Luna coordinó el análisis y DeepSeek V4.1 Flash recopiló contexto.\n\n${reportSummary}\n\nHallazgos inline: ${comments.length}.`,
               comments,
             })
+            core.setOutput('published', 'true')
             core.info(`Published review ${response.data.id} with ${comments.length} inline comments.`)
+
+      - name: Complete AI review check run
+        if: always() && steps.approval.outputs.check_run_id != ''
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        env:
+          CHECK_RUN_ID: ${{ steps.approval.outputs.check_run_id }}
+          KEY_AVAILABLE: ${{ steps.key.outputs.available }}
+          REVIEW_OUTCOME: ${{ steps.review.outcome }}
+          PUBLISH_OUTCOME: ${{ steps.publish.outcome }}
+          COMMENTS: ${{ steps.publish.outputs.comments }}
+          REPORT_SUMMARY: ${{ steps.publish.outputs.summary }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        with:
+          script: |
+            const { owner, repo } = context.repo
+            const check_run_id = Number(process.env.CHECK_RUN_ID)
+            const keyAvailable = process.env.KEY_AVAILABLE === 'true'
+            const reviewOutcome = process.env.REVIEW_OUTCOME || 'skipped'
+            const publishOutcome = process.env.PUBLISH_OUTCOME || 'skipped'
+            let conclusion
+            let title
+            let summary
+            if (!keyAvailable) {
+              conclusion = 'neutral'
+              title = 'AI review skipped'
+              summary = '`OPENCODE_API_KEY` is not configured in this repository, so the review did not run.'
+            } else if (reviewOutcome === 'success' && publishOutcome === 'success') {
+              const comments = Number(process.env.COMMENTS || '0')
+              conclusion = 'success'
+              title = comments > 0
+                ? `AI review completed with ${comments} inline comment(s)`
+                : 'AI review completed with no actionable findings'
+              const reportSummary = (process.env.REPORT_SUMMARY || '').trim() || 'Revisión automática completada.'
+              summary = `${reportSummary}\n\nHallazgos inline: ${comments}.\n\n[Ver ejecución](${process.env.RUN_URL})`
+            } else {
+              conclusion = 'failure'
+              title = 'AI review failed'
+              summary = `La revisión con IA no terminó correctamente (paso de revisión: ${reviewOutcome}; paso de publicación: ${publishOutcome}).\n\n[Ver logs](${process.env.RUN_URL})`
+            }
+            await github.rest.checks.update({
+              owner,
+              repo,
+              check_run_id,
+              status: 'completed',
+              conclusion,
+              completed_at: new Date().toISOString(),
+              output: { title, summary: summary.slice(0, 60000) },
+            })
