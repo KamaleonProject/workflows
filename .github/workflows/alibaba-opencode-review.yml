@@ -2,9 +2,14 @@ name: Alibaba Open Code Review (inline)
 
 on:
   workflow_call:
+    inputs:
+      pr_number:
+        description: Pull request number approved by a human (comment command or manual dispatch).
+        required: true
+        type: number
     secrets:
       OPENCODE_API_KEY:
-        description: OpenCode Go API key used by both configured models.
+        description: OpenCode Go API key configured in each consumer repository.
         required: false
 
 permissions:
@@ -14,23 +19,61 @@ permissions:
 jobs:
   review:
     name: AI review with inline comments
-    if: >-
-      github.event_name == 'pull_request' &&
-      github.event.pull_request != null &&
-      github.event.pull_request.head.repo.full_name == github.repository &&
-      github.event.pull_request.draft == false
     runs-on: ubuntu-latest
     timeout-minutes: 35
+    concurrency:
+      group: ai-review-${{ github.repository }}-${{ inputs.pr_number }}
+      cancel-in-progress: true
     permissions:
       contents: read
       pull-requests: write
     steps:
-      - name: Check out the pull request commit
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Verify human approval and resolve the pull request
+        id: approval
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        env:
+          APPROVAL_COMMAND: /ai-review
+          REQUESTED_PR: ${{ inputs.pr_number }}
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
-          fetch-depth: 0
-          persist-credentials: false
+          script: |
+            const allowedAssociations = new Set(['OWNER', 'MEMBER', 'COLLABORATOR'])
+            const eventName = context.eventName
+            if (eventName === 'issue_comment') {
+              const issue = context.payload.issue
+              const comment = context.payload.comment
+              if (!issue?.pull_request) {
+                throw new Error('Human approval must be given with a comment command on a pull request.')
+              }
+              if (!(comment?.body ?? '').includes(process.env.APPROVAL_COMMAND)) {
+                throw new Error(`Human approval must include ${process.env.APPROVAL_COMMAND}.`)
+              }
+              if (!allowedAssociations.has(comment.author_association)) {
+                throw new Error(`Only repository owners, organization members, or collaborators can approve AI review runs (author_association: ${comment.author_association}).`)
+              }
+              if (issue.number !== Number(process.env.REQUESTED_PR)) {
+                throw new Error('The requested pull request number does not match the commented issue.')
+              }
+            } else if (eventName === 'workflow_dispatch') {
+              // Manual workflow dispatch is an explicit human action.
+            } else {
+              throw new Error(`This workflow requires explicit human approval per commit and cannot run automatically on ${eventName} events. Comment ${process.env.APPROVAL_COMMAND} on the pull request or start it with workflow_dispatch.`)
+            }
+
+            const { owner, repo } = context.repo
+            const pull_number = Number(process.env.REQUESTED_PR)
+            if (!Number.isInteger(pull_number) || pull_number <= 0) {
+              throw new Error('pr_number must be a positive integer.')
+            }
+            const pull = await github.rest.pulls.get({ owner, repo, pull_number })
+            if (pull.data.state !== 'open') {
+              throw new Error('Only open pull requests can be reviewed.')
+            }
+            if (pull.data.head.repo?.full_name !== `${owner}/${repo}`) {
+              throw new Error('Pull requests from forks are refused so the API key is never exposed to untrusted code.')
+            }
+            core.setOutput('number', String(pull_number))
+            core.setOutput('base_sha', pull.data.base.sha)
+            core.setOutput('head_sha', pull.data.head.sha)
 
       - name: Check whether the OpenCode key was provided
         id: key
@@ -40,10 +83,18 @@ jobs:
         run: |
           if [[ -z "$OPENCODE_API_KEY" ]]; then
             echo "available=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::OPENCODE_API_KEY is not available; skipping the AI review."
+            echo "::notice::OPENCODE_API_KEY is not available in this repository; skipping the AI review."
           else
             echo "available=true" >> "$GITHUB_OUTPUT"
           fi
+
+      - name: Check out the approved pull request commit
+        if: steps.key.outputs.available == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.approval.outputs.head_sha }}
+          fetch-depth: 0
+          persist-credentials: false
 
       - name: Set up Node.js
         if: steps.key.outputs.available == 'true'
@@ -73,8 +124,8 @@ jobs:
         shell: bash
         env:
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ steps.approval.outputs.base_sha }}
+          HEAD_SHA: ${{ steps.approval.outputs.head_sha }}
           EVENTS_FILE: ${{ runner.temp }}/opencode-review-events.jsonl
         run: |
           set -euo pipefail
@@ -151,7 +202,8 @@ jobs:
         uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
         env:
           EVENTS_FILE: ${{ runner.temp }}/opencode-review-events.jsonl
-          EXPECTED_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          EXPECTED_HEAD_SHA: ${{ steps.approval.outputs.head_sha }}
+          PR_NUMBER: ${{ steps.approval.outputs.number }}
         with:
           script: |
             const fs = require('node:fs')
@@ -187,10 +239,10 @@ jobs:
             }
 
             const { owner, repo } = context.repo
-            const pull_number = context.payload.pull_request.number
+            const pull_number = Number(process.env.PR_NUMBER)
             const pull = await github.rest.pulls.get({ owner, repo, pull_number })
             if (pull.data.head.sha !== process.env.EXPECTED_HEAD_SHA) {
-              throw new Error('The PR head changed during review; refusing to publish stale inline comments.')
+              throw new Error('The PR head changed since the run was approved; refusing to publish stale inline comments.')
             }
             const files = await github.paginate(github.rest.pulls.listFiles, {
               owner, repo, pull_number, per_page: 100,
