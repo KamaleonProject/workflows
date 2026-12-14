@@ -212,7 +212,12 @@ jobs:
           script: |
             const fs = require('node:fs')
             const rawEvents = fs.readFileSync(process.env.EVENTS_FILE, 'utf8')
-            const textParts = []
+            const textByPart = new Map()
+            const orderedText = []
+            const rememberText = (id, text) => {
+              textByPart.set(id, (textByPart.get(id) ?? '') + text)
+              orderedText.push(text)
+            }
             for (const [index, rawLine] of rawEvents.split(/\r?\n/).entries()) {
               if (!rawLine.trim()) continue
               let event
@@ -225,22 +230,72 @@ jobs:
                 throw new Error(`OpenCode returned an error event: ${JSON.stringify(event.error)}`)
               }
               const part = event.part ?? event.properties?.part
-              if (part?.type === 'text' && typeof part.text === 'string') textParts.push(part.text)
-              else if (event.type === 'text' && typeof event.text === 'string') textParts.push(event.text)
+              if (part?.type === 'text' && typeof part.text === 'string') {
+                // OpenCode 2 streams text parts as deltas; OpenCode 1 emits each
+                // part once in full. Concatenating by part id handles both.
+                rememberText(part.id ?? part.messageID ?? `part-${index}`, part.text)
+              } else if (event.type === 'text' && typeof event.text === 'string') {
+                rememberText(`event-${index}`, event.text)
+              }
             }
-            const output = textParts.join('').trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '')
-            const start = output.indexOf('{')
-            const end = output.lastIndexOf('}')
-            if (start < 0 || end < start) throw new Error('OpenCode did not return the required JSON report.')
-            let report
-            try {
-              report = JSON.parse(output.slice(start, end + 1))
-            } catch (error) {
-              throw new Error(`OpenCode report is not valid JSON: ${error.message}`)
+            // The stream can contain preamble text, subagent text, and a partial
+            // text repeated in different parts. Scan every candidate text for
+            // complete JSON objects and pick the last report-shaped one.
+            function extractJsonObjects(text) {
+              const objects = []
+              let index = 0
+              while (index < text.length) {
+                const open = text[index]
+                if (open !== '{' && open !== '[') {
+                  index++
+                  continue
+                }
+                let depth = 0
+                let inString = false
+                let escaped = false
+                let end = -1
+                for (let cursor = index; cursor < text.length; cursor++) {
+                  const char = text[cursor]
+                  if (inString) {
+                    if (escaped) escaped = false
+                    else if (char === '\\') escaped = true
+                    else if (char === '"') inString = false
+                  } else if (char === '"') {
+                    inString = true
+                  } else if (char === '{' || char === '[') {
+                    depth++
+                  } else if (char === '}' || char === ']') {
+                    depth--
+                    if (depth === 0) {
+                      end = cursor
+                      break
+                    }
+                  }
+                }
+                if (end === -1) {
+                  index++
+                  continue
+                }
+                try {
+                  objects.push(JSON.parse(text.slice(index, end + 1)))
+                } catch {}
+                index = end + 1
+              }
+              return objects
             }
-            if (!report || typeof report.summary !== 'string' || !Array.isArray(report.findings)) {
-              throw new Error('OpenCode report must contain a string summary and a findings array.')
+            const reports = new Map()
+            for (const candidate of [...textByPart.values(), orderedText.join('')]) {
+              for (const value of extractJsonObjects(candidate)) {
+                if (value && typeof value.summary === 'string' && Array.isArray(value.findings)) {
+                  reports.set(JSON.stringify(value), value)
+                }
+              }
             }
+            if (reports.size === 0) {
+              const preview = orderedText.join('').slice(-800)
+              throw new Error(`OpenCode did not return a JSON report with summary and findings. Text preview: ${preview}`)
+            }
+            const report = [...reports.values()].at(-1)
 
             const { owner, repo } = context.repo
             const pull_number = Number(process.env.PR_NUMBER)
