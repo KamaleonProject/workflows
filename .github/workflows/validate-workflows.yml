@@ -1,0 +1,21 @@
+name: Validate workflows
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/**'
+  push:
+    branches:
+      - main
+    paths:
+      - '.github/workflows/**'
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: Lint reusable workflows
+    permissions:
+      contents: read
+    uses: ./.github/workflows/lint-github-actions.yml
