@@ -23,6 +23,7 @@ on:
 permissions:
   contents: read
   pull-requests: write
+  checks: write
 
 jobs:
   review:
@@ -47,7 +48,7 @@ Para producción, fija la llamada a un tag estable o a un SHA; usa `@main` solo 
 
 ### Comportamiento y seguridad
 
-- Requiere `pull-requests: write` en el caller para publicar la revisión.
+- Requiere `pull-requests: write` y `checks: write` en el caller. Con `checks: write` el workflow crea un check run llamado **AI review** sobre el commit head aprobado del PR (visible en la pestaña Checks y en branch protection si se quiere): queda `in_progress` mientras corre y termina como `success` (con el resumen y el número de comentarios inline), `neutral` si falta `OPENCODE_API_KEY` o `failure` si falla la revisión o la publicación.
 - Gate humano: el workflow reutilizable rechaza cualquier evento que no sea `issue_comment` con `/ai-review` de un propietario, miembro o colaborador, o `workflow_dispatch`. Un caller mal configurado no puede ejecutar la revisión automáticamente.
 - Como el caller se dispara con `issue_comment`, GitHub ejecuta la definición desde la rama por defecto del repositorio consumidor, no desde la rama del PR: un PR no puede modificar el caller ni el gate para exponer el secreto.
 - Solo revisa PRs abiertos cuyo head pertenece al mismo repositorio. Los PRs de forks se rechazan para no exponer la clave; si falta el secreto, el job lo indica y no llama a los modelos.
